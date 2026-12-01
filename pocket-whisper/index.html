@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#10231F">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<title>Pocket Whisper</title>
+<style>
+:root{--bg:#EEF3F1;--ink:#10231F;--muted:#5B6F6A;--card:#fff;--line:#CFDCD8;--accent:#0F766E;--rec:#D62F3B;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0C1A17;--ink:#E7F1EE;--muted:#93ABA5;--card:#13252F;--line:#25403A;--accent:#2DD4BF;--rec:#FF5A66;color-scheme:dark}}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{background:var(--bg);color:var(--ink);font:17px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+main{max-width:34rem;margin:0 auto;padding:1.25rem}
+h1{font-size:1.6rem;margin:.5rem 0 .25rem}
+p.sub{margin:0 0 1.25rem;color:var(--muted)}
+.status{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:.8rem 1rem;margin-bottom:1rem}
+.bar{height:6px;background:var(--line);border-radius:3px;margin-top:.6rem;overflow:hidden}
+.bar>i{display:block;height:100%;width:0;background:var(--accent);transition:width .2s}
+.row{display:flex;gap:.75rem;align-items:center;margin-bottom:1rem}
+select{flex:1;font:inherit;padding:.6rem;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+#rec{width:100%;padding:1.1rem;border:0;border-radius:16px;font:600 1.15rem system-ui,sans-serif;background:var(--accent);color:#fff;cursor:pointer}
+#rec:disabled{opacity:.45}
+#rec.on{background:var(--rec)}
+#rec:focus-visible,button:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+textarea{width:100%;min-height:12rem;margin-top:1rem;padding:.9rem;font:inherit;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink);resize:vertical}
+.small{display:flex;gap:.75rem;margin-top:.75rem}
+.small button{flex:1;padding:.7rem;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);font:inherit;cursor:pointer}
+</style>
+</head>
+<body>
+<main>
+<h1>Pocket Whisper</h1>
+<p class="sub">Speech to text that runs only on your phone. Your voice never leaves it.</p>
+<div class="status" role="status" aria-live="polite"><span id="msg">Getting ready…</span><div class="bar"><i id="fill"></i></div></div>
+<div class="row"><label for="lang">Language</label>
+<select id="lang"><option value="english">English</option><option value="hindi">Hindi</option><option value="punjabi">Punjabi</option><option value="french">French</option><option value="auto">Detect it for me</option></select></div>
+<button id="rec" disabled>Tap to start talking</button>
+<textarea id="out" placeholder="Your words will show up here." aria-label="Your text"></textarea>
+<div class="small"><button id="copy">Copy text</button><button id="clear">Clear</button></div>
+</main>
+<script type="module">
+import { pipeline } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.0.2/+esm";
+const $ = id => document.getElementById(id);
+const msg = $("msg"), fill = $("fill"), rec = $("rec"), out = $("out");
+let asr, recorder, chunks = [], stream;
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+
+try {
+  msg.textContent = "Getting the voice model. This is a one-time download of about 40 MB.";
+  asr = await pipeline("automatic-speech-recognition", "onnx-community/whisper-tiny", {
+    dtype: "q8", device: "wasm",
+    progress_callback: p => {
+      if (p.status === "progress" && typeof p.progress === "number") {
+        fill.style.width = p.progress.toFixed(0) + "%";
+        msg.textContent = "Downloading the voice model… " + p.progress.toFixed(0) + "%";
+      }
+    }
+  });
+  fill.style.width = "100%";
+  msg.textContent = "Ready. Works with no internet now.";
+  rec.disabled = false;
+} catch (e) {
+  msg.textContent = "Could not get the model. Connect to the internet once and reload the page.";
+}
+
+async function toAudio(blob) {
+  const buf = await blob.arrayBuffer();
+  const ctx = new AudioContext({ sampleRate: 16000 });
+  const decoded = await ctx.decodeAudioData(buf);
+  await ctx.close();
+  return decoded.getChannelData(0);
+}
+
+rec.addEventListener("click", async () => {
+  if (recorder && recorder.state === "recording") { recorder.stop(); return; }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    msg.textContent = "The microphone is blocked. Allow it in your browser settings and try again.";
+    return;
+  }
+  chunks = [];
+  recorder = new MediaRecorder(stream);
+  recorder.ondataavailable = e => chunks.push(e.data);
+  recorder.onstop = async () => {
+    stream.getTracks().forEach(t => t.stop());
+    rec.classList.remove("on"); rec.disabled = true;
+    rec.textContent = "Working on it…";
+    msg.textContent = "Turning your voice into text…";
+    try {
+      const audio = await toAudio(new Blob(chunks));
+      const lang = $("lang").value;
+      const opts = { task: "transcribe", chunk_length_s: 30, stride_length_s: 5 };
+      if (lang !== "auto") opts.language = lang;
+      const res = await asr(audio, opts);
+      out.value = (out.value ? out.value + "\n" : "") + res.text.trim();
+      msg.textContent = "Done. Tap the button to talk again.";
+    } catch (e) {
+      msg.textContent = "Something went wrong with that recording. Try a shorter one.";
+    }
+    rec.disabled = false;
+    rec.textContent = "Tap to start talking";
+  };
+  recorder.start();
+  rec.classList.add("on");
+  rec.textContent = "Tap to stop";
+  msg.textContent = "Listening…";
+});
+
+$("copy").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText(out.value); msg.textContent = "Copied."; }
+  catch (e) { out.select(); msg.textContent = "Press and hold the text to copy it."; }
+});
+$("clear").addEventListener("click", () => { out.value = ""; });
+</script>
+</body>
+</html>
